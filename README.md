@@ -35,6 +35,16 @@ The provider itself is plain chat completions: models come from `GET /models`,
 streaming, tools and usage behave as with any other provider. Set request
 parameters with `/params` as usual.
 
+One model needs explaining: **Auto**. Copilot's `/models` never lists it (on
+Free and Student plans every listed model is picker-disabled — Auto is the only
+model the plan may use), so the plugin adds it itself, first in the list.
+Choosing `auto` asks `POST /auto` with your prompt for a session: Copilot picks
+the model and mints the session token the request then carries, and the pick is
+reused until it expires. `auto` asks at the default routing tier, `balance`;
+`auto/efficiency` and `auto/intelligence` bias the pick toward cheaper or more
+capable models. If Copilot offers no Auto session, the model is left out of the
+request and Copilot picks on the request itself.
+
 ## Layout
 
 ```

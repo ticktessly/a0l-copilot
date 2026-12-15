@@ -2,6 +2,6 @@
   "name": "ticktessly/a0l_copilot",
   "title": "GitHub Copilot",
   "description": "A GitHub Copilot subscription as a provider: device sign-in, the token exchange, Copilot models over chat completions",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "a0lite": ">=0.1"
 }

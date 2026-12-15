@@ -40,6 +40,9 @@ HEADERS = {  # the editor identity every Copilot request carries; without it the
 TOKEN = "COPILOT_GITHUB_TOKEN"
 SIGN_IN = "Not signed in to Muse. Run /provider and choose it again."
 exchanged: dict = {}  # the GitHub token -> its Copilot token, when it runs out, and the host it named
+auto_sessions: dict = {}  # the GitHub token -> Auto's session: its token, the model it picked, when it runs out
+AUTO_VERSION = "2026-08-01"  # the X-GitHub-Api-Version POST /auto takes; another is a 404
+TIERS = ("efficiency", "balance", "intelligence")  # the routing profiles POST /auto takes, cheapest first; `fast` is inline chat's, not offered
 
 
 def post(url: str, values: dict) -> dict:
@@ -130,8 +133,88 @@ def sign(call: Call) -> None:
         raise RuntimeError(SIGN_IN) from None
     if host := (answer.get("endpoints") or {}).get("api"):
         provider.url = host.rstrip("/")
-    provider.headers = {"Authorization": f"Bearer {answer['token']}", **HEADERS}
+    headers = dict(HEADERS)
+    if call.args[1].startswith("/auto"):
+        headers["X-GitHub-Api-Version"] = AUTO_VERSION
+    if not call.args[1].startswith("/auto") and (session := provider._extras.get("copilot.session")):
+        headers["Copilot-Session-Token"] = session
+    provider.headers = {"Authorization": f"Bearer {answer['token']}", **headers}
+    if provider._extras.get("copilot.omit_model") and len(call.args) > 2 and isinstance(call.args[2], dict):
+        call.args[2].pop("model", None)  # Auto with no session to ask: Copilot picks when the model is left out
+
+
+@before("extensions.llm.models")
+async def models(call: Call) -> None:
+    """Auto first, then the models by id: Copilot lists no `auto` in /models, and it is the only model a Student plan may pick.
+
+    Beside `auto` itself (the default tier, balance) each tier is its own model: `auto/efficiency` and
+    `auto/intelligence` ask POST /auto to bias its pick toward cheaper or more capable models.
+    """
+    provider = call.args[0]
+    if provider.api == "copilot":
+        with await asyncio.to_thread(llm.fetch, provider, "/models") as response:
+            ids = sorted(model["id"] for model in json.load(response)["data"] if model.get("id"))
+        call.result = ["auto", "auto/balance", "auto/efficiency", "auto/intelligence",
+                       *[model for model in ids if model != "auto" and not model.startswith("auto/")]]
+
+
+def prompt_of(messages: list[dict]) -> str:
+    """The last thing the user said, as text: what POST /auto picks a model for."""
+    for message in reversed(messages):
+        if message["role"] != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            text = "".join(piece.get("text", "") for piece in content if piece.get("type") == "text")
+            if text.strip():
+                return text
+    return "hi"
+
+
+async def chat(provider: llm.Provider, model: str, messages: list[dict], on_text, tools) -> dict:
+    """Chat completions, with Auto resolved: POST /auto picks the model and gives the session its requests carry.
+
+    Without an Auto session to ask, or when the pick is not served on chat completions, the model is left
+    out and Copilot picks on the request itself. A refusal after a piece arrived is raised, not retried.
+    """
+    if model != "auto" and not model.startswith("auto/"):
+        return await llm.chat_completions(provider, model, messages, on_text, tools)
+    tier = model.removeprefix("auto/") if model.startswith("auto/") else "balance"
+    if tier not in TIERS:
+        tier = "balance"
+    github = f"{config.env().get(TOKEN, '')}:{tier}"
+    session = auto_sessions.get(github)
+    if not session or session["expires_at"] < time.time() + 60:
+        try:
+            with await asyncio.to_thread(llm.fetch, provider, "/auto", {"prompt": prompt_of(messages), "tier": tier}) as response:
+                answer = json.load(response)
+            picked = answer["selected_model"]
+            session = {"token": answer["session_token"], "model": picked["id"],
+                       "expires_at": answer.get("expires_at") or int(time.time()) + 3600,
+                       "endpoints": picked.get("supported_endpoints") or []}
+            auto_sessions[github] = session
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            session = None  # no Auto to ask: the request below goes without a model
+    arrived = []
+    def hear(text):
+        arrived.append(text)
+        on_text(text)
+    if session and (not session["endpoints"] or "/chat/completions" in session["endpoints"]):
+        provider._extras["copilot.session"] = session["token"]
+        try:
+            return await llm.chat_completions(provider, session["model"], messages, hear, tools)
+        except RuntimeError:
+            if arrived:
+                raise
+            auto_sessions.pop(github, None)  # the pick was refused: ask again next time
+    provider._extras.pop("copilot.session", None)
+    provider._extras["copilot.omit_model"] = True
+    return await llm.chat_completions(provider, model, messages, on_text, tools)
 
 
 llm.PRESETS["copilot"] = PRESET
-llm.APIS["copilot"] = llm.chat_completions
+llm.APIS["copilot"] = chat

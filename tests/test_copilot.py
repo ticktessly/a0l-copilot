@@ -41,6 +41,9 @@ from plugins.ticktessly.a0l_copilot.extensions import copilot  # noqa: E402
 
 class Server(BaseHTTPRequestHandler):
     exchanges = 0
+    autos = 0
+    auto_tiers = []
+    auto_down = False
     asked = []  # (path, headers, body) of the chat requests that arrived
 
     def log_message(self, *args):  # keep the test output clean
@@ -71,6 +74,21 @@ class Server(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/auto":
+            type(self).autos += 1
+            type(self).auto_tiers.append(body.get("tier"))
+            if type(self).auto_down or self.headers.get("X-GitHub-Api-Version") != "2026-08-01":
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.answer(json.dumps({"session_token": "sess_test", "expires_at": int(time.time()) + 86400,
+                                    "selected_model": {"id": "picked", "supported_endpoints": ["/chat/completions"]}}).encode())
+            return
+        if body.get("model") == "picked" and self.headers.get("Copilot-Session-Token") != "sess_test":
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b'{"error": {"code": "model_not_supported"}}')
+            return
         type(self).asked.append((self.path, dict(self.headers), body))
         lines = b'data: {"choices": [{"delta": {"content": "hello"}}]}\n\ndata: [DONE]\n\n'
         self.answer(lines, "text/event-stream")
@@ -86,8 +104,10 @@ class CopilotTest(unittest.TestCase):
 
     def setUp(self):
         config.save({"provider": "copilot", "model": "a"})
-        Server.exchanges, Server.asked = 0, []
+        Server.exchanges, Server.autos, Server.asked, Server.auto_tiers = 0, 0, [], []
+        Server.auto_down = False
         copilot.exchanged.clear()
+        copilot.auto_sessions.clear()
 
     def test_preset_is_registered(self):
         self.assertIs(llm.PRESETS["copilot"], copilot.PRESET)
@@ -101,7 +121,8 @@ class CopilotTest(unittest.TestCase):
     def test_exchange_is_cached_and_names_the_host(self):
         config.set_env(copilot.TOKEN, "ghu_test")
         provider = llm.current()[0]
-        self.assertEqual(asyncio.run(llm.models(provider)), ["a", "b"])
+        self.assertEqual(asyncio.run(llm.models(provider)),
+                         ["auto", "auto/balance", "auto/efficiency", "auto/intelligence", "a", "b"])
         reply = asyncio.run(llm.complete([{"role": "user", "content": "hi"}], lambda text: None))
         self.assertEqual(reply["content"], "hello")
         self.assertEqual(Server.exchanges, 1)  # one exchange served both requests
@@ -110,6 +131,38 @@ class CopilotTest(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer tid_test")
         self.assertEqual(headers["Copilot-Integration-Id"], "vscode-chat")
         self.assertEqual(body["model"], "a")
+
+    def test_models_list_auto_first(self):
+        config.set_env(copilot.TOKEN, "ghu_test")
+        self.assertEqual(asyncio.run(llm.models(llm.current()[0]))[:4],
+                         ["auto", "auto/balance", "auto/efficiency", "auto/intelligence"])
+
+    def test_auto_picks_a_model_and_sends_its_session(self):
+        config.set_env(copilot.TOKEN, "ghu_test")
+        config.save({"model": "auto"})
+        provider = llm.current()[0]
+        for _ in range(2):
+            reply = asyncio.run(llm.complete([{"role": "user", "content": "hi"}], lambda text: None))
+            self.assertEqual(reply["content"], "hello")
+        self.assertEqual(Server.autos, 1)  # one pick served both requests
+        self.assertEqual(Server.auto_tiers, ["balance"])  # plain `auto` asks at the default tier
+        path, headers, body = Server.asked[-1]
+        self.assertEqual(body["model"], "picked")
+        self.assertEqual(headers["Copilot-Session-Token"], "sess_test")
+
+    def test_auto_tier_asks_for_that_tier(self):
+        config.set_env(copilot.TOKEN, "ghu_test")
+        config.save({"model": "auto/intelligence"})
+        asyncio.run(llm.complete([{"role": "user", "content": "hi"}], lambda text: None))
+        self.assertEqual(Server.auto_tiers, ["intelligence"])
+
+    def test_auto_without_a_session_leaves_the_model_out(self):
+        config.set_env(copilot.TOKEN, "ghu_test")
+        config.save({"model": "auto"})
+        Server.auto_down = True
+        reply = asyncio.run(llm.complete([{"role": "user", "content": "hi"}], lambda text: None))
+        self.assertEqual(reply["content"], "hello")
+        self.assertNotIn("model", Server.asked[-1][2])
 
 
 if __name__ == "__main__":
